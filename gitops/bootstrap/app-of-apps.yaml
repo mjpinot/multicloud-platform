@@ -1,0 +1,32 @@
+# App-of-Apps pattern: one Argo CD Application (this file) manages a set of child
+# Applications (all services + infrastructure add-ons).
+# Why App-of-Apps over ApplicationSet: App-of-Apps gives explicit control over
+# which applications exist and lets us gate new environments with PR review.
+# ApplicationSet is better when environments are dynamic (see ADR-003).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform-root
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io   # deletes child resources on Application deletion
+  annotations:
+    # Notifications: send Slack message on sync/health change
+    notifications.argoproj.io/subscribe.on-sync-succeeded.slack: platform-deployments
+    notifications.argoproj.io/subscribe.on-health-degraded.slack: platform-incidents
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/acme/platform.git
+    targetRevision: main
+    path: gitops/bootstrap/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true        # remove resources not in Git (drift elimination)
+      selfHeal: true     # re-apply if someone kubectl-edits the cluster
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true   # avoids annotation size issues with large CRDs

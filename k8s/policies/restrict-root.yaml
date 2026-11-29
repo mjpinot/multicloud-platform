@@ -1,0 +1,81 @@
+# Kyverno policy: enforce non-root containers and read-only root filesystems.
+# Why Kyverno over OPA/Gatekeeper: Kyverno uses native YAML syntax (no Rego),
+# and can both VALIDATE and MUTATE. The mutate rule auto-fills the security context
+# on pods that don't specify it, so older workloads get a safe default without code changes.
+# OPA/Gatekeeper is more powerful for custom complex policies, but Kyverno covers
+# 90% of CIS K8s Benchmark needs with far less operational complexity.
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-root-containers
+  annotations:
+    policies.kyverno.io/title: Disallow Root Containers
+    policies.kyverno.io/category: Pod Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >
+      Containers must not run as root (UID 0). Prevents privilege escalation
+      if the container is compromised. Maps to CIS K8s 5.2.6.
+spec:
+  background: true
+  rules:
+    - name: check-containers
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: ["platform-dev", "platform-staging", "platform-prod"]
+      validate:
+        message: "Containers must not run as root (runAsNonRoot: true)"
+        pattern:
+          spec:
+            securityContext:
+              runAsNonRoot: true
+            containers:
+              - =(securityContext):
+                  =(runAsUser): ">0"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-readonly-rootfs
+  annotations:
+    policies.kyverno.io/title: Require ReadOnly Root Filesystem
+    policies.kyverno.io/category: Pod Security
+    policies.kyverno.io/severity: high
+spec:
+  background: true
+  rules:
+    - name: check-containers
+      match:
+        any:
+          - resources: { kinds: [Pod], namespaces: ["platform-prod"] }
+      validate:
+        message: "readOnlyRootFilesystem must be true in production"
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: true
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privilege-escalation
+  annotations:
+    policies.kyverno.io/title: Disallow Privilege Escalation
+    policies.kyverno.io/severity: critical
+spec:
+  background: true
+  rules:
+    - name: check-containers
+      match:
+        any:
+          - resources: { kinds: [Pod] }
+      validate:
+        message: "allowPrivilegeEscalation must be false"
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: false

@@ -1,0 +1,51 @@
+# HPA + PDB together enforce two constraints:
+# 1) Scale out when cpu/mem crosses threshold (HPA)
+# 2) Never have fewer than 2 pods available during rolling updates or node drains (PDB)
+# They must be tuned together: minReplicas >= PDB.minAvailable + 1
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: frontend
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: frontend
+  minReplicas: 2    # always HA (dev can override to 1 via patch)
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60    # 60% headroom before scaling; aggressive for latency-sensitive workloads
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30    # react quickly to spikes (SLO: request completion)
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300   # be conservative scaling down (5 min) to avoid yo-yo
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: frontend
+spec:
+  minAvailable: 1   # at least 1 pod live during node drain / rolling update
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend

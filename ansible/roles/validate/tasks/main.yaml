@@ -1,0 +1,33 @@
+---
+# Post-provision validation: verify the hardening actually took effect.
+# Why validate after configure: an Ansible run can silently fail on a
+# locked-down host; validation catches "applied but ineffective" drift.
+
+- name: Verify auditd is running
+  ansible.builtin.systemd:
+    name: auditd
+  register: auditd_status
+  failed_when: auditd_status.status.ActiveState != "active"
+
+- name: Verify SSH does not permit root login
+  ansible.builtin.command: sshd -T
+  register: sshd_effective
+  changed_when: false
+  failed_when: "'permitrootlogin no' not in sshd_effective.stdout | lower"
+
+- name: Verify kernel sysctls are applied
+  ansible.posix.sysctl:
+    name: "{{ item }}"
+    value: "1"
+    state: present
+    reload: false
+  check_mode: true
+  register: sysctl_check
+  failed_when: sysctl_check.changed
+  loop:
+    - net.ipv4.conf.all.rp_filter
+    - kernel.randomize_va_space
+
+- name: Fail if any validation failed
+  ansible.builtin.debug:
+    msg: "Host {{ inventory_hostname }} passed hardening validation."

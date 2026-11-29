@@ -1,0 +1,27 @@
+{
+  "name": "platform-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Web tier: serves the SPA and proxies API calls with structured logging and OpenTelemetry",
+  "main": "src/server.js",
+  "engines": { "node": ">=22" },
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "lint": "eslint src",
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.57.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.200.0",
+    "@opentelemetry/sdk-node": "^0.200.0",
+    "express": "^4.21.0",
+    "pino": "^9.5.0"
+  },
+  "devDependencies": {
+    "eslint": "^9.15.0"
+  }
+}

@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: platform-prod
+commonLabels:
+  app.kubernetes.io/environment: prod
+resources:
+  - ../../base
+  - rollout.yaml     # Argo Rollouts replaces the base Deployment in prod for canary
+patches:
+  - path: serviceaccount-patch.yaml  # injects IRSA / Azure Workload Identity annotation
+images:
+  - name: ghcr.io/acme/platform-frontend
+    newTag: sha-latest

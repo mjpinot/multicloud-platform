@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <!--
+    Structured JSON logging (ECS-style) via logstash-encoder.
+    Why not logfmt or plain text: the OTel Collector / Fluent Bit pipelines and
+    downstream analytics (Grafana Loki, CloudWatch Insights, Azure Log Analytics)
+    all consume ndjson natively; a JSON log line needs zero parsing config and
+    gives field-level indexing out of the box.
+  -->
+  <springProfile name="dev">
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+      <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+        <pattern>%d{ISO8601} %-5level [%thread] %logger{36} - %msg%n</pattern>
+      </encoder>
+    </appender>
+  </springProfile>
+
+  <springProfile name="!(dev)">
+    <appender name="JSON" class="ch.qos.logback.core.ConsoleAppender">
+      <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+        <customFields>{"service":"platform-backend"}</customFields>
+        <fieldNames>
+          <timestamp>@timestamp</timestamp>
+          <version>[ignore]</version>
+          <level>level</level>
+        </fieldNames>
+        <!-- include MDC so OTel trace_id/span_id reach the JSON output -->
+        <includeMdc>true</includeMdc>
+      </encoder>
+    </appender>
+  </springProfile>
+
+  <root level="INFO">
+    <appender-ref ref="JSON"/>
+    <appender-ref ref="STDOUT"/>
+  </root>
+</configuration>

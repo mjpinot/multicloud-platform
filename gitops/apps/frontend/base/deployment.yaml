@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    app.kubernetes.io/name: frontend
+    app.kubernetes.io/part-of: platform
+spec:
+  # replicas intentionally omitted at base level — HPA manages the count.
+  # Defining it here and also having an HPA causes them to fight on every sync.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frontend
+      annotations:
+        # Restart on configmap/secret change — Reloader will update this hash
+        checksum/config: placeholder
+    spec:
+      serviceAccountName: frontend
+      automountServiceAccountToken: false   # don't mount credentials unless explicitly needed
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault   # enables seccomp filtering; reduces syscall attack surface
+      terminationGracePeriodSeconds: 30     # must be > SHUTDOWN_GRACE_MS in the app
+      containers:
+        - name: frontend
+          image: ghcr.io/acme/platform-frontend:latest   # kustomize overlay replaces this tag
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: APP_ENV
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace    # dev/staging/prod namespace drives env flag
+            - name: OTEL_SERVICE_NAME
+              value: platform-frontend
+          envFrom:
+            - secretRef:
+                name: frontend-secrets         # injected by External Secrets Operator
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              # NOTE: set no CPU limit — CPU throttling is a silent killer of p99 latency.
+              # Only memory limit to trigger OOM instead of an invisible hang.
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true        # immutable container FS; logs/tmp go to emptyDir
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /started
+              port: http
+            failureThreshold: 12         # 12 × 5s = 60s max startup
+            periodSeconds: 5
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          # Preferred (not required) spread across zones — degrades gracefully if only
+          # 2 AZs are available for spot nodes
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: frontend
+                topologyKey: topology.kubernetes.io/zone
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: frontend

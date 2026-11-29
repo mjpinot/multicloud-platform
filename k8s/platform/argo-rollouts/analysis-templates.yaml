@@ -1,0 +1,36 @@
+# Prometheus-backed analysis: fail the rollout if error ratio or p99 latency
+# breaches the SLO during canary. This is the core "automated rollback" primitive.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: success-rate
+  namespace: platform-prod
+spec:
+  args:
+    - name: service-name
+      value: frontend
+  metrics:
+    - name: error-ratio
+      interval: 30s
+      count: 5                    # sample 5 times over ~2.5 min
+      successCondition: result[0] < 0.01    # < 1% of requests 5xx — matches our SLO
+      failureLimit: 2             # abort after 2 consecutive bad samples
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            sum(rate(http_server_duration_seconds_count{service="{{args.service-name}}",http.status_code=~"5.."}[1m]))
+            /
+            sum(rate(http_server_duration_seconds_count{service="{{args.service-name}}"}[1m]))
+    - name: p99-latency
+      interval: 30s
+      count: 5
+      successCondition: result[0] < 0.5    # p99 < 500ms
+      failureLimit: 2
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            histogram_quantile(0.99,
+              sum(rate(http_server_duration_seconds_bucket{service="{{args.service-name}}"}[5m])) by (le)
+            )

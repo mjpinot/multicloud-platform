@@ -1,0 +1,33 @@
+# Kyverno: image verification via Sigstore Cosign.
+# Only images signed with the keyless OIDC identity used in CI can run in prod.
+# This closes the "someone docker push'd a rogue image" attack vector —
+# even if an attacker gains push access to the registry, they cannot forge a
+# valid Cosign transparency log entry without controlling the GitHub OIDC token.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signatures
+  annotations:
+    policies.kyverno.io/title: Verify Image Signatures
+    policies.kyverno.io/severity: critical
+spec:
+  background: false   # must be admission-time, not background scan
+  rules:
+    - name: verify-platform-images
+      match:
+        any:
+          - resources: { kinds: [Pod], namespaces: ["platform-prod"] }
+      verifyImages:
+        - imageReferences:
+            - "ghcr.io/acme/platform-*"
+          attestors:
+            - count: 1
+              entries:
+                - keyless:
+                    subject: "https://github.com/acme/platform/.github/workflows/*.yaml@refs/heads/main"
+                    issuer: "https://token.actions.githubusercontent.com"
+                    rekor:
+                      url: "https://rekor.sigstore.dev"
+          mutateDigest: true      # pin image references to @sha256 on admission
+          verifyDigest: true
+          required: true

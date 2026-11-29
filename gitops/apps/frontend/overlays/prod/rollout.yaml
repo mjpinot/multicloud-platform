@@ -1,0 +1,42 @@
+# Argo Rollouts: progressive delivery in production.
+# Strategy = canary (not blue-green) because:
+#  - canary shares node capacity with the stable version (cheaper than 2x full env)
+#  - canary catches "small % of users affected" issues that blue-green's all-or-nothing
+#    switch cannot (blue-green either works for everyone or fails for everyone)
+# Blue-green remains the right choice when the app has breaking DB migrations
+# that make the old version incompatible with the new one.
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: frontend
+spec:
+  replicas: 6
+  strategy:
+    canary:
+      canaryService: frontend-canary   # sends canary pods traffic for analysis
+      stableService: frontend-stable
+      trafficRouting:
+        # Gateway API-based traffic routing (successor to ingress+nginx)
+        plugins:
+          argoproj-labs/gatewayAPI:
+            httpRoute: frontend-route
+            namespace: platform-prod
+      steps:
+        # Each step: route a % of traffic to canary, pause, run analysis.
+        # If analysis fails (error rate or latency breach) → auto-rollback.
+        - setWeight: 10
+        - pause: { duration: 2m }
+        - analysis:
+            templates:
+              - templateName: success-rate
+        - setWeight: 25
+        - pause: { duration: 5m }
+        - analysis:
+            templates:
+              - templateName: success-rate
+        - setWeight: 50
+        - pause: { duration: 5m }
+        - analysis:
+            templates:
+              - templateName: success-rate
+        - setWeight: 100   # full cutover, canary becomes stable

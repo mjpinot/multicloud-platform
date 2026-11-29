@@ -1,0 +1,93 @@
+---
+# OS hardening role — applies to any RHEL/Amazon Linux 2023 / Ubuntu 22.04 host.
+# Mapping: CIS Benchmark Level 1 for Server (applicable controls only).
+# This runs against EKS node launch templates OR on-prem hybrid edge nodes.
+
+- name: Ensure auditd is installed and running (CIS 4.1.1)
+  ansible.builtin.package:
+    name: audit
+    state: present
+  notify: restart auditd
+
+- name: Deploy auditd rules (CIS 4.1.x)
+  ansible.builtin.copy:
+    src: auditd.rules
+    dest: /etc/audit/rules.d/hardening.rules
+    mode: "0640"
+    owner: root
+    group: root
+  notify: reload auditd rules
+
+- name: Configure sysctl — network hardening (CIS 3.x)
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: true
+    sysctl_file: /etc/sysctl.d/99-hardening.conf
+  loop:
+    - { key: net.ipv4.ip_forward,                       value: "1" }   # required for k8s pod routing
+    - { key: net.ipv4.conf.all.rp_filter,               value: "1" }
+    - { key: net.ipv4.conf.all.accept_source_route,     value: "0" }
+    - { key: net.ipv4.conf.all.log_martians,            value: "1" }
+    - { key: net.ipv4.tcp_syncookies,                   value: "1" }
+    - { key: kernel.randomize_va_space,                 value: "2" }   # ASLR full (CIS 1.6.2)
+    - { key: fs.protected_hardlinks,                    value: "1" }
+    - { key: fs.protected_symlinks,                     value: "1" }
+
+- name: Disable unused/dangerous kernel modules (CIS 3.5.x)
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: absent
+    persistent: blacklist
+  loop:
+    - cramfs
+    - squashfs
+    - udf
+    - dccp
+    - sctp
+    - rds
+    - tipc
+
+- name: Configure password policy (CIS 5.4.x)
+  ansible.builtin.lineinfile:
+    path: /etc/security/pwquality.conf
+    regexp: "^{{ item.key }}"
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - { key: minlen,  value: 14 }
+    - { key: minclass,value: 4 }
+    - { key: maxrepeat, value: 3 }
+    - { key: reject_username, value: 1 }
+
+- name: Ensure SSH is configured securely (CIS 5.2.x)
+  ansible.builtin.template:
+    src: sshd_config.j2
+    dest: /etc/ssh/sshd_config.d/hardening.conf
+    mode: "0600"
+    owner: root
+    group: root
+    validate: /usr/sbin/sshd -T -f %s
+  notify: restart sshd
+
+- name: Disable root login (CIS 5.2.10)
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config.d/hardening.conf
+    regexp: "^PermitRootLogin"
+    line: "PermitRootLogin no"
+  notify: restart sshd
+
+- name: Configure fail2ban for SSH brute-force protection
+  ansible.builtin.package:
+    name: fail2ban
+    state: present
+  notify: restart fail2ban
+
+- name: Set umask (CIS 5.4.5)
+  ansible.builtin.replace:
+    path: /etc/profile
+    regexp: 'umask \d+'
+    replace: 'umask 027'
+
+- name: Flush handlers immediately so services restart before validation
+  ansible.builtin.meta: flush_handlers

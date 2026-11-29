@@ -1,0 +1,71 @@
+# OpenTelemetry Collector — central fan-out hub.
+# Why not go direct from app to backend: the collector decouples the exporter
+# protocol from the backend. Switching from Jaeger to Tempo requires only a
+# collector config change, not a redeployment of every service.
+# It also handles retries, batching, tail-based sampling (via probabilistic or
+# OTel's tail sampling processor), and cross-cloud routing.
+apiVersion: opentelemetry.io/v1alpha1
+kind: OpenTelemetryCollector
+metadata:
+  name: platform
+  namespace: monitoring
+spec:
+  mode: Deployment
+  config: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: "0.0.0.0:4317" }
+          http: { endpoint: "0.0.0.0:4318" }
+
+    processors:
+      batch:
+        timeout: 5s
+        send_batch_size: 1000
+      memory_limiter:
+        # Prevents OOM in collector if traffic spikes: starts dropping when
+        # memory reaches 80% of limit
+        check_interval: 1s
+        limit_mib: 400
+        spike_limit_mib: 100
+      # Resource detection: adds cluster/node labels automatically
+      resourcedetection:
+        detectors: [env, eks, azure, gcp, system]
+        timeout: 5s
+      tail_sampling:
+        # Always sample errors and slow traces (> 500ms); randomly sample 5% of normal traffic
+        decision_wait: 10s
+        num_traces: 100000
+        policies:
+          - name: error-traces
+            type: status_code
+            status_code: { status_codes: [ERROR] }
+          - name: slow-traces
+            type: latency
+            latency: { threshold_ms: 500 }
+          - name: policy-5pct
+            type: probabilistic
+            probabilistic: { sampling_percentage: 5 }
+
+    exporters:
+      otlphttp/tempo:
+        endpoint: http://tempo.monitoring:4318
+      prometheus:
+        endpoint: "0.0.0.0:8889"    # Prometheus scrapes this for OTel-generated metrics
+      loki:
+        endpoint: http://loki.monitoring:3100/loki/api/v1/push
+
+    service:
+      pipelines:
+        traces:
+          receivers:  [otlp]
+          processors: [memory_limiter, batch, resourcedetection, tail_sampling]
+          exporters:  [otlphttp/tempo]
+        metrics:
+          receivers:  [otlp]
+          processors: [memory_limiter, batch, resourcedetection]
+          exporters:  [prometheus]
+        logs:
+          receivers:  [otlp]
+          processors: [memory_limiter, batch, resourcedetection]
+          exporters:  [loki]

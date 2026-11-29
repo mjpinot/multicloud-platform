@@ -1,0 +1,151 @@
+name: Frontend CI
+
+# Triggered only when files under apps/frontend or the workflow itself change.
+# Why path filters: in a monorepo, triggering backend CI on a CSS change burns
+# 5+ minutes of unnecessary Java compilation. Path filters keep CI feedback < 90s.
+on:
+  push:
+    branches: [main]
+    paths: ['apps/frontend/**', '.github/workflows/frontend-ci.yaml']
+  pull_request:
+    paths: ['apps/frontend/**', '.github/workflows/frontend-ci.yaml']
+
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: true   # cancel stale PR runs when new commits push
+
+permissions:
+  id-token: write   # OIDC → cloud registry (no static cloud keys!)
+  contents: read
+  packages: write   # push to GHCR
+  security-events: write  # upload SARIF from code scan
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/platform-frontend
+
+jobs:
+  lint-test:
+    name: Lint & Unit Test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  build-push:
+    name: Build, Scan & Push
+    needs: lint-test
+    runs-on: ubuntu-24.04
+    # Only build & push on main or manual dispatch; PRs from forks only lint
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      tag: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        # Buildx enables cache-from/cache-to with remote registry caches
+
+      # Authenticate to GHCR using the GitHub OIDC token — no long-lived secrets.
+      # For ECR/ACR this would be aws-actions/configure-aws-credentials with role-to-assume
+      # or azure/login with client-id + subscription-id (federated credential), never keys.
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=long         # immutable ref: sha-<40 hex> → used for GitOps update
+            type=ref,event=branch        # :main
+            type=semver,pattern={{version}}  # :1.2.3 when pushed from tag
+
+      - name: Build & push (BuildKit cache to registry)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/frontend
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true          # attaches SLSA level-1 provenance attestation
+          sbom: true                # attaches SPDX SBOM to the image index
+          # Registry-side cache: pulls cache layers from previous pushes.
+          # This is cheaper than GHA cache for large node_modules; hits ~80% on typical runs.
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          exit-code: 1              # fail the build on critical CVEs in production gate
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()   # upload even if Trivy found issues so they appear in the UI
+        with:
+          sarif_file: trivy-results.sarif
+
+      # Cosign image signing: provides a verifiable chain from code to registry.
+      # Verification in admission: Kyverno ImageVerify policy (k8s/policies/image-verify.yaml)
+      # will reject any image not signed with this key.
+      - name: Sign image with Cosign (keyless OIDC)
+        uses: sigstore/cosign-installer@v3
+      - run: |
+          cosign sign --yes \
+            "${{ env.IMAGE }}@${{ steps.push.outputs.digest }}"
+        env:
+          COSIGN_EXPERIMENTAL: "1"   # enables keyless signing via Sigstore Fulcio/Rekor
+
+  update-gitops:
+    name: Update GitOps manifest (dev)
+    needs: build-push
+    runs-on: ubuntu-24.04
+    # Runs only after a successful push to main.
+    # This job updates the IMAGE TAG in the gitops/ directory (same repo here, separate
+    # repo in production). It commits with [skip ci] to prevent an infinite CI loop:
+    # the commit message convention means no workflow with the path filter will re-trigger.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITOPS_PAT }}   # write-scoped PAT; in prod this would be a machine user
+
+      - name: Patch kustomization image tag
+        run: |
+          cd gitops/apps/frontend/overlays/dev
+          # kustomize edit set image is idempotent and produces a clean diff
+          kustomize edit set image \
+            "ghcr.io/${{ github.repository_owner }}/platform-frontend=${{ env.IMAGE }}:sha-${{ github.sha }}"
+
+      - name: Commit and push [skip ci]
+        run: |
+          git config user.name  "platform-bot"
+          git config user.email "bot@acme.example"
+          git add gitops/
+          git diff --cached --quiet && exit 0  # nothing changed, skip
+          git commit -m "chore(gitops): frontend dev → sha-${{ github.sha }} [skip ci]"
+          git push

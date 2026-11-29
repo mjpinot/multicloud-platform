@@ -1,0 +1,8 @@
+# dev: scale to 1 to save cost; PDB minAvailable becomes 1 of 1 (node drain allowed)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: frontend
+spec:
+  minReplicas: 1
+  maxReplicas: 3

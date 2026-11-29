@@ -1,0 +1,16 @@
+---
+# Site playbook: harden all hybrid/edge/on-prem nodes, configure bastion,
+# and validate the resulting state. Runs post-Terraform (host inventory is
+# produced by Terraform outputs written to inventory/hosts.yaml).
+- name: Harden and bootstrap hybrid edge nodes
+  hosts: edge, onprem
+  become: true
+  gather_facts: true
+  roles:
+    - role: os-hardening
+    - role: bastion
+    - role: validate
+  post_tasks:
+    - name: Report hardened hosts to the channel
+      ansible.builtin.debug:
+        msg: "Hardened {{ inventory_hostname }} ({{ ansible_facts['os_family'] }})"
