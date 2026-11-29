@@ -4,48 +4,36 @@
 - **Date**: 2026-11-28
 - **Deciders**: Principal Cloud Architect, CTO, Head of SRE
 
+---
+
 ## Context
 
-We need a platform for a global SaaS product. Options:
+We need a resilient global platform architecture for a regulated SaaS product. Four options were evaluated:
 
-1. Single cloud, single region (simplest, cheapest, weakest DR)
-2. Single cloud, multi-region (good DR, vendor lock-in)
-3. Multi-cloud active/active (highest cost, most complex)
-4. Multi-cloud active/passive with role separation (this ADR)
+1. Single cloud, single region (lowest cost, unacceptable regional DR risk)
+2. Single cloud, multi-region (strong DR, full vendor lock-in)
+3. Multi-cloud active/active (highest resilience, extreme operational and network tax)
+4. **Multi-cloud active/passive with role separation (Selected)**
 
 ## Decision
 
-**Option 4**: AWS EKS (eu-west-1) for primary workloads, Azure AKS (westeurope)
-for EU-sovereignty workloads + warm DR, GCP for data/ML tier (BigQuery, GKE inference).
+Adopt **Option 4**:
+- **AWS EKS (`eu-west-1`)**: Primary customer-facing workload cluster.
+- **Azure AKS (`westeurope`)**: EU data-residency tier + warm Disaster Recovery failover cluster.
+- **GCP (`europe-west1`)**: Private-only Data & ML tier (BigQuery EU + Vertex AI + GKE Autopilot inference).
+- **On-Premises Datacenter (`192.168.100.0/24`)**: Legacy ERP + factory-floor K3s edge inference linked via site-to-site VPN into AWS Transit Gateway and hardened using shared Ansible roles (`ansible/roles/os-hardening`).
 
-## Why (the defense)
+## Rationale
 
-**Why not fully multi-cloud active/active?** It doubles the operational surface area —
-every change must be validated on two CSPs, every outage drill is 2x work, and the
-cost of redundant networking (VPN, private peering, transit) is 60-80% of the
-single-cloud bill. For a platform with < 50 services, the operational tax exceeds
-the resilience benefit.
+- **Avoiding Active/Active Tax**: Full active/active multi-cloud doubles testing overhead and inflates networking bills by 60–80%. For a platform with fewer than 50 microservices, the operational complexity outweighs the marginal availability gain.
+- **Two Clouds Where Justified**: Satisfies GDPR / Schrems II EU residency requirements in Azure West Europe and preserves commercial leverage during cloud contract renewals.
+- **Best-of-Breed Data Tier**: GCP BigQuery and Vertex AI serve batch ML workloads without exposing public load balancers (private peering/VPN only).
 
-**Why two clouds at all?** Two reasons that survive scrutiny:
-1. **EU data residency**: GDPR + Schrems II makes a US-region-only architecture
-   legally risky for EU customer data. Azure West Europe hosts that tier.
-2. **Negotiating leverage**: contract renewal pricing improves with a credible
-   second-cloud migration path.
+## Trade-Offs & Mitigations
 
-**Why GCP separately?** The data/ML team uses BigQuery + Vertex AI, which are
-genuinely superior to Redshift/SageMaker for our batch-ML workload. Splitting the
-data tier is not lock-in avoidance, it's best-of-breed selection. GCP access is
-private-only (no public LBs), reachable via Transit Gateway → Cloud VPN peering.
-
-**On-prem/hybrid**: the existing datacenter runs legacy ERP + latency-sensitive
-edge inference for factory-floor IoT. These are integrated via a site-to-site VPN
-into AWS Transit Gateway; edge nodes run K3s and are configured by the same Ansible
-roles (`ansible/roles/os-hardening`), keeping the operational model unified.
-
-## Trade-offs and consequences
-
-- **Cost**: ~1.3x single-cloud (extra cross-cloud networking, secondary cluster kept warm)
-- **Complexity**: two IaC codebases (Terraform handles both; separate state per cloud)
-- **SKILL RISK**: platform engineers must know both AWS and Azure. Mitigation: 
-  Terraform modules abstract the differences; only the platform team touches cloud-native CLI.
-- **DR validation**: quarterly failover drill mandatory (see `docs/dr/disaster-recovery-plan.md`)
+| Trade-Off | Mitigation |
+|---|---|
+| ~1.3x single-cloud infrastructure cost | Scale AKS `workspot` Spot pool to `min_count = 0` until failover or EU workload burst |
+| Multi-provider IaC complexity | Separate Terraform remote state per cloud/environment; shared modular conventions |
+| Cross-cloud skill risk | Platform team abstracts cloud specifics behind Terraform modules and ESO/OTel standards |
+| DR staleness | Mandatory quarterly failover drills tracked in [Disaster Recovery Plan](../dr/disaster-recovery-plan.md) |

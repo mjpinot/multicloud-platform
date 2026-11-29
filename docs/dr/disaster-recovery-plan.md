@@ -1,54 +1,73 @@
-# Disaster Recovery Plan
+# Disaster Recovery & Business Continuity Plan
 
-## RTO / RPO Targets
+This plan defines Recovery Time Objectives (RTO), Recovery Point Objectives (RPO), failover mechanics from **AWS `eu-west-1`** to **Azure `westeurope`**, backup retention policies, and mandatory quarterly game-day validation.
 
-| Tier | Service | RTO | RPO | Strategy |
+---
+
+## 1. Recovery Objectives (RTO / RPO)
+
+| Tier | Component | Target RTO | Target RPO | Recovery Strategy |
 |---|---|---|---|---|
-| Tier 0 | platform-frontend | < 15 min | 0 (stateless) | Multi-region active/active, Argo CD auto-heal |
-| Tier 0 | platform-backend  | < 15 min | 0 (stateless)  | Same |
-| Tier 1 | Postgres (config DB) | < 1 h | < 5 min | RDS Multi-AZ + cross-region replica |
-| Tier 1 | Terraform state (S3) | < 30 min | < 15 min | S3 versioned + CRR |
-| Tier 2 | Argo CD (argocd NS) | < 2 h | < 1 h | Velero daily backup to S3 |
+| **Tier 0** | `platform-frontend` | `< 15 min` | `0` (stateless) | Warm AKS peer + Argo CD auto-sync + Route 53 health-check failover |
+| **Tier 0** | `platform-backend` | `< 15 min` | `0` (stateless) | Warm AKS peer + Argo CD auto-sync + Route 53 health-check failover |
+| **Tier 1** | Config Database (PostgreSQL) | `< 1 hour` | `< 5 min` | RDS Multi-AZ + cross-cloud logical replication (Debezium -> Azure SQL) |
+| **Tier 1** | Terraform State (S3) | `< 30 min` | `< 15 min` | S3 versioning + Cross-Region Replication (CRR) |
+| **Tier 2** | Argo CD Control Plane | `< 2 hours` | `< 1 hour` | Daily Velero backup to S3 + declarative Git repo rebuild |
 
-## Failure scenarios and runbooks
+---
 
-### Scenario 1: EKS node group failure (all 3 AZs)
-- **Detection**: Prometheus `KubeNodeNotReady` alert within 2 min
-- **Failover**: Argo CD ApplicationSet has an Azure AKS peer; promote by updating `targetCluster` in ApplicationSet and committing
-- **Traffic switch**: Change AWS Route 53 health check record to point `api.acme.com` at AKS Ingress IP
-- **Estimated RTO**: 10–15 min (manual DNS change) or < 5 min (automated via Route 53 health check failover)
-- **Test cadence**: Quarterly chaos experiment (see `chaos/node-kill.yaml`)
+## 2. Failure Scenarios & Failover Procedures
 
-### Scenario 2: AWS region outage (`eu-west-1`)
-- **Failover target**: Azure AKS `westeurope`
-- **Data**: Postgres read replica in Azure (using logical replication via Debezium → Azure SQL)
-- **DNS**: Route53 latency-based routing with health checks auto-fails over in < 60s
-- **Estimated RTO**: < 15 min (fully automated DNS), < 60s for health-check-based routing
-- **Comms**: PagerDuty → Slack #platform-incidents within 2 min of alert
+### Scenario A: EKS Node Group Failure (All 3 AZs)
 
-### Scenario 3: Argo CD control plane unavailable
-- **Impact**: New deployments blocked; running apps unaffected (Kubernetes objects remain)
-- **Recovery**: Velero restore from S3 (`velero restore create --from-backup argocd-daily`)
-- **Estimated RTO**: < 30 min
+- **Detection**: Prometheus `KubeNodeNotReady` alert fires within `2 min`.
+- **Failover Steps**:
+  1. Promote the Azure AKS warm DR peer by updating the target cluster in Argo CD / GitOps manifests and committing to `main`.
+  2. Verify AKS `workspot` Spot pool scales up from `0` and pods pass `/readyz` + `/actuator/health/readiness`.
+  3. Switch Route 53 record for `api.acme.com` to the Azure AKS Ingress IP (or allow automated Route 53 health-check failover).
+- **Expected RTO**: `< 5 min` (automated DNS health checks) / `10–15 min` (manual cutover).
 
-### Scenario 4: Secrets Manager unavailable
-- **Impact**: New pods cannot start (ESO cannot inject secrets); existing running pods unaffected
-- **Mitigation**: Kubernetes Secrets are retained (`deletionPolicy: Retain`); new pods use existing K8s Secret
-- **Recovery**: ESO retries automatically when Secrets Manager comes back (exponential backoff)
+### Scenario B: Full AWS `eu-west-1` Region Outage
 
-## State backup schedule
+- **Failover Target**: Azure AKS in `westeurope` (`10.20.0.0/16`).
+- **Database Promotion**: Promote the Azure PostgreSQL/SQL read replica fed by Debezium logical replication and verify write consistency.
+- **Secrets Continuity**: AKS workloads authenticate via Azure Workload Identity against `ClusterSecretStore/azure-keyvault`.
+- **DNS Cutover**: Route 53 latency-based routing with health checks fails over in `< 60 seconds`.
+- **Communications**: PagerDuty triggers Slack `#platform-incidents` within `2 min`.
 
-| Resource | Backup tool | Destination | Frequency | Retention |
+### Scenario C: Argo CD Control Plane Unavailable
+
+- **Blast Radius**: Running workloads remain completely unaffected; only new GitOps syncs are paused.
+- **Recovery**:
+  ```bash
+  velero restore create --from-backup argocd-daily
+  kubectl -n argocd rollout status deploy/argocd-server
+  ```
+- **Expected RTO**: `< 30 min`.
+
+### Scenario D: AWS Secrets Manager Unavailable
+
+- **Blast Radius**: Existing running pods continue serving; ESO cannot refresh secrets until API recovers.
+- **Built-in Mitigation**: `ExternalSecret` resources set `deletionPolicy: Retain`, keeping existing Kubernetes Secrets intact so newly scheduled pods can still start using cached secret values. ESO automatically retries with exponential backoff.
+
+---
+
+## 3. Backup & Retention Schedule
+
+| Asset | Backup Mechanism | Destination | Frequency | Retention |
 |---|---|---|---|---|
-| K8s objects (all NS) | Velero | S3 `acme-dr-backups/velero/` | Daily | 30 days |
-| Postgres | RDS automated + manual | S3 (encrypted) | Continuous / 1h | 35 days |
-| Terraform state | S3 versioning | Same bucket | On every apply | 90 days |
-| Argo CD app specs | Git (declarative) | GitHub (3 replicas) | Continuous | Indefinite |
+| **Cluster Objects (All NS)** | Velero | S3 `acme-dr-backups/velero/` | Daily | `30 days` |
+| **PostgreSQL Database** | RDS Automated + Snapshots | Encrypted S3 | Continuous / 1h | `35 days` |
+| **Terraform State** | S3 Object Versioning + CRR | Versioned S3 bucket | Every `apply` | `90 days` |
+| **Argo CD / GitOps Specs** | Declarative Git | GitHub (replicated) | Continuous | Indefinite |
 
-## Chaos / failover test scenarios
+---
+
+## 4. Quarterly Chaos & Failover Validation
+
+Failover assumptions rot if untested. Run the Chaos Mesh node-failure experiment quarterly (store under `chaos/node-kill.yaml`) and record findings in a post-drill report:
 
 ```yaml
-# chaos/node-kill.yaml — Chaos Mesh experiment
 apiVersion: chaos-mesh.org/v1alpha1
 kind: NodeChaos
 metadata:
@@ -56,7 +75,7 @@ metadata:
 spec:
   action: node-failure
   mode: random-max-percent
-  value: "33"       # kill 1/3 of workload nodes
+  value: "33"
   selector:
     nodeSelectors:
       role: workload
@@ -64,5 +83,3 @@ spec:
   scheduler:
     cron: "@monthly"
 ```
-
-Run quarterly, results reviewed in SRE post-mortem documented in `docs/runbooks/`.

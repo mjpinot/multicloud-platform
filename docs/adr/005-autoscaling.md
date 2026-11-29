@@ -1,45 +1,30 @@
-# ADR-005: Cluster Autoscaling Strategy — Node Groups + KEDA
+# ADR-005: Cluster & Workload Autoscaling Strategy
 
 - **Status**: Accepted
+- **References**: `gitops/apps/frontend/base/hpa.yaml`, `infra/terraform/modules/aws-eks/`, `infra/terraform/modules/azure-aks/`
+
+---
 
 ## Context
 
-Workload scaling needs: (a) pods scale on demand, (b) nodes scale to fit pods,
-(c) cost minimised. Options: HPA+Cluster Autoscaler, HPA+Karpenter, KEDA for
-event-driven, mixed.
+The platform must scale pods rapidly on demand, right-size compute nodes automatically, and minimize cloud spend across both AWS EKS and Azure AKS without breaching availability SLOs during node drains or Spot interruptions.
 
 ## Decision
 
-- **HPA** (per-service, CPU/memory based) for request-driven pods
-- **Karpenter** on AWS EKS for node scaling (replacing managed node groups for workloads)
-- **Cluster Autoscaler** on Azure AKS (Karpenter Azure support is newer; CA is battle-tested there)
-- **KEDA** for queue-driven scale (batch jobs consuming from MSK/Pub/Sub)
+| Scaling Layer | AWS EKS | Azure AKS |
+|---|---|---|
+| **Request-Driven Pods** | HorizontalPodAutoscaler (CPU 60% / Mem 80%) + PodDisruptionBudget | HorizontalPodAutoscaler + PodDisruptionBudget |
+| **Queue-Driven Batch Pods** | KEDA (scales on Kafka/MSK consumer lag) | KEDA (scales on backlog depth) |
+| **Compute Nodes** | Karpenter (workload bin-packing & Spot) + managed on-demand system pool | AKS Cluster Autoscaler + ephemeral Spot node pool (`workspot`) |
 
-## Why
+## Rationale
 
-**Karpenter over Cluster Autoscaler (AWS):**
-- CA works within pre-defined node groups; Karpenter provisions right-sized
-  EC2 instances directly, choosing from the full spot/on-demand market each time
-- Bin-packing efficiency: our measured node utilisation went from ~35% (node groups)
-  to ~65% (Karpenter), a direct infra cost reduction
-- Native spot handling: 2-minute interruption → drain + reschedule built in
+- **Karpenter on AWS**: Provisions right-sized EC2 instances directly across diversified Spot markets with native 2-minute interruption draining, lifting measured cluster bin-packing utilization from ~35% to ~65%.
+- **Cluster Autoscaler on Azure**: Prioritizes operational maturity where AKS Cluster Autoscaler + ephemeral Spot node pools is battle-tested.
+- **KEDA for Batch Jobs**: CPU-based HPA cannot observe 100,000 queued scoring messages; KEDA scales directly on topic lag.
+- **HPA + PDB Co-Design**: Every HPA enforces `minReplicas >= PDB.minAvailable + 1` (e.g., `minReplicas: 2` with `minAvailable: 1` in `hpa.yaml`) so voluntary drains never drop availability to zero.
 
-**Why CA on Azure anyway:** Karpenter's Azure provider (Cloud Provider Azure) is
-younger; AKS cluster-autoscaler + ephemeral-spot node pools is the boring, proven
-choice. Multi-cloud principle: choose the boring option when the novel one's
-ecosystem maturity is uneven across clouds.
+## Trade-Offs
 
-**KEDA rationale:** HPA can't see queue depth. Our nightly scoring jobs are
-triggered by Kafka topic lag; scaling pods on CPU while 100k messages wait is
-useless. KEDA scales on the actual backlog metric.
-
-**PDB co-design:** every service with an HPA also gets a PDB. Without one, a
-node drain during peak can take availability to zero. `minAvailable` is set so
-that HPA min replicas ≥ PDB minAvailable + 1.
-
-## Trade-offs
-
-- Two node-scaling solutions to operate (Karpenter + CA); acceptable because
-  they're cloud-specific and don't interact
-- Karpenter requires a deliberate migration (drain node groups); we kept the
-  system node group managed as a stable fallback
+- Platform engineers operate two cloud-specific node scalers (Karpenter on AWS, CA on Azure); acceptable because the control loops are isolated per cloud.
+- System add-ons remain pinned to managed on-demand node groups tainted with `CriticalAddonsOnly=true:NoSchedule`.

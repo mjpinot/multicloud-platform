@@ -1,42 +1,27 @@
-# ADR-002: Kustomize vs Helm for Deployment Manifests
+# ADR-002: Kustomize vs. Helm for Deployment Manifests
 
 - **Status**: Accepted
+- **Scope**: All Kubernetes manifests under `gitops/` and `k8s/`
+
+---
 
 ## Context
 
-We need a templating/rendering tool for Kubernetes manifests across dev/staging/prod,
-driven by Argo CD. Candidates: Kustomize, Helm, raw YAML per env.
+Argo CD requires a deterministic way to render Kubernetes manifests across `dev`, `staging`, and `prod`. Candidates: Kustomize, Helm, or raw duplicated YAML per environment.
 
 ## Decision
 
-**Kustomize** for first-party application manifests (frontend, backend).
-**Helm** only for third-party charts (Prometheus, Kyverno, Argo Rollouts themselves).
+- **Kustomize** for all **first-party application manifests** (`platform-frontend`, `platform-backend`).
+- **Helm** exclusively for consuming **third-party charts** (`kube-prometheus-stack`, `external-secrets`, `kyverno`, `argo-rollouts`).
 
-## Why
+## Rationale
 
-**Kustomize strengths for our case:**
-- The base manifests live next to app code (`apps/*/base/`), reviewed by the app team
-- Overlays are diffs, not templates — a `git diff` on an overlay shows exactly what
-  changes in staging vs prod, with no hidden values.yaml logic
-- No templating language to debug; no "which values file overrode which" games
-- Native to `kubectl` and Argo CD — zero extra tooling
+- **Diffs Over Templates**: Kustomize overlays (`overlays/dev`, `overlays/prod`) express environment differences as declarative patches. Pull request reviewers see exact YAML diffs rather than debugging nested Go templates and `values.yaml` precedence chains.
+- **Zero Extra DSL**: Native to `kubectl` and Argo CD; CI promotion uses idempotent `kustomize edit set image`.
+- **Pragmatic Ecosystem Reuse**: Upstream operators ship and maintain Helm charts; re-implementing them in Kustomize creates unnecessary maintenance burden.
 
-**Why not Helm for our apps:**
-- Helm's values layering (default → values → values-override → set flags) makes
-  the effective configuration invisible until you run `helm template`
-- Every Helm chart is essentially a new DSL; app teams waste time on chart plumbing
-  instead of their service
-- Kustomize composition (`overlays/dev` → `base`) is Git-native: PR review sees the
-  real diff
+## Trade-Offs
 
-**Why Helm still wins for third-party:**
-- The ecosystem ships Helm charts (kube-prometheus-stack, external-secrets). Writing
-  Kustomize equivalents means re-implementing upstream. We consume charts, we don't author them.
-
-## Trade-offs
-
-- Kustomize has no release/rollback concept — Argo CD provides that via Git history revert
-- Cross-app composition (e.g. "deploy frontend only if backend chart deployed") needs
-  Argo CD sync waves, not Helm dependencies
-- If we later need dynamic, parameter-heavy deployments (many tenant clusters),
-  ApplicationSet + Helm may supersede this ADR
+- Kustomize lacks native release rollback commands — Argo CD + Git revert provides auditable rollbacks instead.
+- Cross-application ordering relies on Argo CD sync waves rather than Helm chart sub-dependencies.
+- If future multi-tenant cluster count grows dynamically, Argo CD `ApplicationSet` + Helm may supersede this ADR.

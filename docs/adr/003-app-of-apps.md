@@ -1,43 +1,27 @@
-# ADR-003: Argo CD Sync Policy — App-of-Apps, Auto-sync by Environment
+# ADR-003: Argo CD Sync Policy — App-of-Apps & Auto-Sync by Environment
 
 - **Status**: Accepted
+- **References**: `gitops/bootstrap/app-of-apps.yaml`, `gitops/bootstrap/apps/frontend-dev.yaml`
+
+---
 
 ## Context
 
-Argo CD can sync automatically (self-heal + prune) or manually. Which policy per environment,
-and which bootstrap pattern (App-of-Apps vs ApplicationSet)?
+We need both a cluster bootstrap pattern (App-of-Apps vs. ApplicationSet) and a sync policy (`automated` vs. manual) across `dev`, `staging`, and `prod`.
 
 ## Decision
 
-- **Bootstrap**: App-of-Apps (single `platform-root` Application manages child Applications)
-- **dev**: `automated: { prune: true, selfHeal: true }` — full auto
-- **staging**: `automated: { prune: true, selfHeal: true }` — full auto
-- **prod**: `automated: { prune: true, selfHeal: true }` with **sync windows** (change freeze
-  outside business hours) and Argo Rollouts canary gating the actual pod rollout
+- **Bootstrap Pattern**: App-of-Apps — a single `platform-root` Application reconciles child Application specs in `gitops/bootstrap/apps/`.
+- **Sync Policy**: `automated: { prune: true, selfHeal: true }` across `dev`, `staging`, and `prod`.
+- **Production Guardrails**: Enforce Argo CD **sync windows** (09:00–16:00 UTC Mon–Fri, overrideable via `argocd app sync --force` during emergencies) and gate actual pod traffic via **Argo Rollouts** canary analysis.
 
-## Why
+## Rationale
 
-**Auto-sync everywhere (self-heal):** Git is the single source of truth. Manual sync
-inevitably creates drift ("I'll just kubectl patch it now, fix Git later" — later never comes).
-Self-heal reverts manual changes within the refresh interval (3m default), so the only
-way to change the cluster is a Git commit. This is the core GitOps discipline.
+- **Eliminate Drift**: Manual sync invites ad-hoc `kubectl patch` hotfixes that diverge from Git. `selfHeal: true` reverts out-of-band mutations within Argo CD's reconciliation loop.
+- **Separate Manifest Sync from Traffic Cutover**: Auto-sync delivers desired state promptly, while Argo Rollouts safely shifts traffic `10% -> 25% -> 50% -> 100%` with automated Prometheus rollback.
+- **Explicit Environment Review**: Because environments are fixed (`dev/staging/prod`), adding a new environment is a plain YAML file in `gitops/bootstrap/apps/` reviewed in a PR.
 
-**Why we still gate prod:** auto-sync applies manifests; Argo Rollouts gates the
-*deployment*. Even with auto-sync, a bad image will roll out slowly (10%→25%→50%)
-with automated rollback on SLO breach. The canary analysis is our safety net, not the sync policy.
+## Trade-Offs
 
-**App-of-Apps over ApplicationSet:**
-- Our environments are fixed (dev/staging/prod), not dynamic. ApplicationSet shines
-  when you generate Applications from a list (e.g. one per tenant/cluster) — we don't.
-- App-of-Apps is a plain Application YAML, trivially reviewable in a PR.
-- Adding a new environment = adding one file to `bootstrap/apps/`, reviewed like any code.
-
-**Sync windows for prod:** block syncs outside 09:00–16:00 UTC Mon–Fri unless emergency.
-Reduces 3am bad-rollout risk; emergencies use `argocd app sync --force` with on-call approval.
-
-## Trade-offs
-
-- Self-heal + HPA conflict: Argo CD sees HPA's `spec.replicas` change as drift.
-  Mitigated with `ignoreDifferences` on `/spec/replicas` (already in the Application manifests).
-- App-of-Apps requires a manually-created "root" — chicken-and-egg at bootstrap. We accept
-  one `kubectl apply` at cluster creation, then everything is Git-driven.
+- **HPA Conflict**: Argo CD treats HPA replica changes as drift unless ignored; mitigated via `ignoreDifferences` on `/spec/replicas`.
+- **Bootstrap Chicken-and-Egg**: Requires one initial `kubectl apply -f gitops/bootstrap/app-of-apps.yaml` at cluster creation.
